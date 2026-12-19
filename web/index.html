@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CardScope · 显存看板</title>
+<link rel="stylesheet" href="ui.css">
+<script src="demo.js" defer></script>
+<script src="ui.js" defer></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#465bde"/><path fill="white" d="m6 21 6-11h5l-6 11zm6 5 9-16h5l-9 16zm8 0 7-12 3 5-4 7z"/></svg>CardScope</div>
+  <nav><button id="monitor" class="active"><i data-icon="dashboard"></i>资源监控</button><button id="manage"><i data-icon="server"></i>服务器管理</button></nav>
+  <div class="window-tools">
+    <button id="demo" class="plain"><i data-icon="demo"></i>查看演示</button>
+    <button id="pin" aria-pressed="false" title="让窗口保持在其他应用上方" hidden><i data-icon="pin"></i><span>窗口置顶</span></button>
+  </div>
+</div></header>
+<main class="wrap">
+  <div class="headline">
+    <div class="heading"><h1>显存概览</h1><span id="mode" hidden>演示数据</span><span id="updated"></span></div>
+    <div class="toolbar">
+      <div class="group">
+        <button id="refresh" aria-label="立即刷新" title="立即刷新"><i data-icon="refresh"></i></button>
+        <label class="select"><select id="interval" aria-label="自动刷新间隔">
+          <option value="0">暂停刷新</option><option value="5">每 5 秒</option><option value="15" selected>每 15 秒</option>
+          <option value="30">每 30 秒</option><option value="60">每 60 秒</option>
+        </select><i data-icon="down"></i></label>
+      </div>
+      <button class="primary add"><i data-icon="plus"></i>添加服务器</button>
+    </div>
+  </div>
+  <div id="stats"></div>
+  <section class="panel">
+    <div class="panelhead">
+      <h2>服务器列表 <small id="count"></small></h2>
+      <div class="legend"><span>显存占比</span><b></b>&lt; 50%<b></b>50–79%<b></b>≥ 80%</div>
+      <div class="filters">
+        <label class="search"><i data-icon="search"></i><input id="query" type="search" placeholder="搜索名称、IP 或型号" aria-label="搜索名称、IP 或型号"></label>
+        <label class="select"><select id="status" aria-label="按状态筛选"><option value="all">全部状态</option><option value="online">在线</option><option value="offline">连接失败</option><option value="high">高占用</option></select><i data-icon="down"></i></label>
+      </div>
+    </div>
+    <div id="list"></div>
+  </section>
+  <footer><span><i data-icon="info"></i>点击服务器查看全部进程，点击单卡筛选任务</span><span>显存按已用 / 总量显示</span></footer>
+</main>
+<dialog id="editor">
+  <form id="connect">
+    <div class="dialoghead"><h2>添加服务器</h2><button type="button" class="close plain" aria-label="关闭"><i data-icon="x"></i></button></div>
+    <div class="formbody">
+      <label>服务器名称<input name="name" placeholder="可选，如 训练节点 01" maxlength="64"></label>
+      <div class="split"><label>IP 地址<input name="host" placeholder="192.0.2.10" required></label>
+      <label>SSH 端口<input name="port" value="22" type="number" min="1" max="65535" required></label></div>
+      <label>登录账号<input name="user" autocomplete="username" placeholder="SSH 用户名" required maxlength="128"></label>
+      <label>登录密码<input name="password" autocomplete="off" type="password" placeholder="SSH 密码" required></label>
+      <label id="save" hidden><input name="remember" type="checkbox">使用 Windows 当前账户加密保存登录信息</label>
+      <div class="note">请连接 Linux 宿主机。需要 Python 3.8+ 和 npu-smi 或 nvidia-smi。默认仅本次运行保留密码。</div>
+      <div id="fingerprint" hidden></div><div id="formerror" role="alert"></div>
+    </div>
+    <div class="bottom"><button type="button" class="close">取消</button><button class="primary" id="submit">连接并添加</button></div>
+  </form>
+</dialog>
+<dialog id="details" aria-label="服务器详情">
+  <div class="dialoghead"><div id="identity"></div><div class="tools"><button class="plain" id="resample" aria-label="刷新详情"><i data-icon="refresh"></i></button><button class="close plain" aria-label="关闭"><i data-icon="x"></i></button></div></div>
+  <div id="detailbody"></div>
+</dialog>
+<dialog id="confirm">
+  <div class="dialoghead"><h2>移除服务器</h2><button class="close plain" aria-label="关闭"><i data-icon="x"></i></button></div>
+  <p id="question"></p>
+  <div class="bottom"><button class="close">取消</button><button class="danger" id="remove">确认移除</button></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+</body>
+</html>
