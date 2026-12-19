@@ -1,13 +1,20 @@
 """Offline regressions. All host information and passwords here are synthetic."""
+import json
 import os
 import secrets
 import shlex
+import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 import app
 import probe
@@ -155,6 +162,47 @@ class ConnectionTests(unittest.TestCase):
             self.assertNotIn("password", restored.handle("/api/list", {})["nodes"][0])
             restored.handle("/api/remove", {"id": node.id})
             self.assertFalse(app.Fleet(store=store).nodes)
+
+
+class DesktopTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows PE")
+    def test_window_launcher_has_no_console(self):
+        launcher = app.HERE / "CardScope.exe"
+        if not launcher.exists():
+            self.skipTest("Run desktop/build.ps1 to test the compiled launcher")
+        data = launcher.read_bytes()
+        pe = struct.unpack_from("<I", data, 0x3C)[0]
+        self.assertEqual(data[pe:pe + 4], b"PE\x00\x00")
+        # IMAGE_OPTIONAL_HEADER.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI
+        self.assertEqual(struct.unpack_from("<H", data, pe + 24 + 68)[0], 2)
+
+    def test_window_pipe_owns_service_lifetime(self):
+        # A simulated profile is sent on the same pipe held by the real window.
+        # Reading /api/list must not trigger an SSH connection.
+        with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
+            [sys.executable, "-B", str(app.HERE / "app.py"), "--desktop", "--profile-stdin"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=dict(os.environ, LOCALAPPDATA=tmp),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ) as proc:
+            try:
+                proc.stdin.write(json.dumps(ConnectionTests.config).encode() + b"\n")
+                proc.stdin.flush()
+                url = urlsplit(proc.stdout.readline().decode().strip())
+                self.assertEqual(url.hostname, "127.0.0.1")
+                request = Request("http://" + url.netloc + "/api/list", data=b"{}",
+                                  headers={"X-CardScope": url.fragment})
+                with build_opener(ProxyHandler({})).open(request, timeout=3) as response:
+                    node, = json.load(response)["nodes"]
+                    self.assertEqual(node["host"], ConnectionTests.config["host"])
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=4), 0)
+                with socket.socket() as sock:
+                    sock.settimeout(0.3)
+                    self.assertNotEqual(sock.connect_ex((url.hostname, url.port)), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
 
 if __name__ == "__main__":
