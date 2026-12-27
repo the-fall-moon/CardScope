@@ -16,7 +16,10 @@ from pathlib import Path
 import paramiko
 
 HERE = Path(__file__).resolve().parent
-PROBE = (HERE / "probe.py").read_bytes()
+_BASE = (HERE / "probe.py").read_bytes()
+PROBE = b"\n".join((_BASE, (HERE / "dcmi_probe.py").read_bytes(), b"serve(dcmi_query)"))
+SMI_PROBE = _BASE + b"\nserve()\n"
+MAX_RESULT = 16 * 1024 * 1024
 STORE = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "CardScope" / "servers.bin"
 ASSETS = {"/": ("index.html", "text/html"), "/ui.css": ("ui.css", "text/css"),
           "/ui.js": ("ui.js", "text/javascript"), "/demo.js": ("demo.js", "text/javascript")}
@@ -85,6 +88,7 @@ class Server:
         self.id = secrets.token_hex(10)
         self.lock = threading.Lock()
         self.client = None
+        self.reader = None
         self.retired = False
         self.auth_failed = False
 
@@ -96,7 +100,13 @@ class Server:
         return dict(id=self.id, **{k: self.config[k] for k in
                                     ("host", "port", "name", "user", "remember")})
 
+    def close_probe(self):
+        if self.reader is not None:
+            self.reader.channel.close()
+            self.reader = None
+
     def close(self):
+        self.close_probe()
         if self.client:
             self.client.close()
             self.client = None
@@ -113,7 +123,46 @@ class Server:
                             timeout=6, auth_timeout=8, banner_timeout=8, channel_timeout=8,
                             allow_agent=False, look_for_keys=False)
 
-    def sample(self, full):
+    def _read_sample(self, program):
+        # Only the fixed source is executable. After the first response, each
+        # newline requests one fresh sample, with no new SSH command or login.
+        if self.reader is None or self.reader.channel.closed:
+            channel = self.client.get_transport().open_session(timeout=8)
+            channel.settimeout(23)
+            self.reader = channel.makefile("rb")
+            channel.exec_command(
+                "python3 -I -B -u -c 'import sys; "
+                f"exec(sys.stdin.buffer.read({len(program)}), dict(__name__=\"cardscope\"))'"
+            )
+            channel.sendall(program)
+        else:
+            self.reader.channel.sendall(b"\n")
+        raw = self.reader.readline(MAX_RESULT)
+        if len(raw) >= MAX_RESULT:
+            raise RequestError("返回的进程信息超过 16 MiB")
+        if not raw.endswith(b"\n"):
+            raise EOFError
+        return json.loads(raw)
+
+    def _snapshot(self):
+        try:
+            return self._read_sample(PROBE)
+        except TimeoutError:
+            # A transport timeout is already longer than the native watchdog.
+            # Don't repeat that wait on an unresponsive connection.
+            raise
+        except (EOFError, OSError, json.JSONDecodeError):
+            self.close_probe()
+            if not self.client.get_transport().is_active():
+                raise
+        # If the native reader exited or produced invalid output, use a new
+        # channel with no native library calls for the rest of this session.
+        try:
+            return self._read_sample(SMI_PROBE)
+        except EOFError:
+            raise RequestError("远端采集失败，请检查 Linux 上的 Python 3.8+ 和命令权限")
+
+    def sample(self):
         with self.lock:
             if self.retired:
                 raise RequestError("服务器已移除")
@@ -121,18 +170,7 @@ class Server:
                 raise RequestError("登录失败，已停止自动登录。请核对凭据后移除并重新添加。")
             try:
                 self.connect()
-                cmd = "python3 -I -B -" + (" --detail" if full else "")
-                stdin, stdout, _ = self.client.exec_command(cmd, timeout=23)
-                with stdout.channel as channel:
-                    stdin.write(PROBE)
-                    stdin.flush()
-                    channel.shutdown_write()
-                    raw = stdout.read(16 * 1024 * 1024)
-                    if len(raw) >= 16 * 1024 * 1024:
-                        raise RequestError("返回的进程信息超过 16 MiB")
-                    if not raw or channel.recv_exit_status() != 0:
-                        raise RequestError("远端采集失败，请检查 Linux 上的 Python 3.8+ 和命令权限")
-                result = json.loads(raw)
+                result = self._snapshot()
                 if "error" in result:
                     raise RequestError(result["error"])
                 result["time"] = int(time.time() * 1000)
@@ -194,7 +232,7 @@ class Fleet:
                 if any(n.address == node.address for n in self.nodes.values()):
                     raise RequestError("该 IP 和端口已添加")
             try:
-                sample = node.sample(False)
+                sample = node.sample()
                 with self.lock:
                     self.insert(node)
                     if node.config["remember"]:
@@ -226,7 +264,7 @@ class Fleet:
                 node.retired = True
                 node.close()
             return {}
-        return node.sample(bool(args.get("full")))
+        return node.sample()
 
 
 class Handler(BaseHTTPRequestHandler):

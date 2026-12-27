@@ -11,12 +11,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import app
+import dcmi_probe
 import probe
 
 
@@ -60,11 +61,9 @@ class DeviceTests(unittest.TestCase):
         with patch("probe.shutil.which", side_effect=lambda name: name == "nvidia-smi"), \
                 patch("probe.run", return_value=xml), \
                 patch("probe.detail", return_value={"pid": 25}) as detail:
-            overview = probe.sample()
-            detail.assert_not_called()
-            result = probe.sample(True)
+            result = probe.sample()
             detail.assert_called_once_with(25)
-        self.assertEqual(overview["tasks"], [])
+        self.assertEqual(result["tasks"], [{"pid": 25}])
         self.assertEqual(len(result["cards"]), 16)
         self.assertEqual(result["cards"][-1]["used"], 3032)
         self.assertEqual(result["jobs"][-1], dict(pid=25, used=3000, device="GPU 15"))
@@ -76,6 +75,73 @@ class DeviceTests(unittest.TestCase):
         self.assertIsNone(cards[0]["used"])
         self.assertFalse(jobs)
         self.assertTrue(notes)
+
+    def test_npu_snapshot_includes_owners_and_drops_finished_tasks(self):
+        cid = "a" * 64
+        rows = [(2, "Ascend", 800, 4096, [(41, 200)]),
+                (5, "Ascend", 900, 4096, [(41, 300)])]
+        reader = Mock(side_effect=[rows, [(2, "Ascend", 600, 4096, [])]])
+        task = dict(pid=41, user="demo", container=cid, command="python train.py")
+        with patch("probe.shutil.which", side_effect=lambda name: name != "nvidia-smi"), \
+                patch("probe.detail", return_value=task) as detail, \
+                patch("probe.run", return_value=cid + " worker\n") as run:
+            occupied = probe.sample(reader)
+            idle = probe.sample(reader)
+        detail.assert_called_once_with(41)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][0], "docker")
+        self.assertEqual(occupied["tasks"][0]["name"], "worker")
+        self.assertEqual(occupied["tasks"][0]["command"], "python train.py")
+        self.assertEqual([j["device"] for j in occupied["jobs"]], ["NPU 2", "NPU 5"])
+        self.assertEqual((idle["jobs"], idle["tasks"]), ([], []))
+
+    def test_failed_driver_falls_back_to_complete_smi_snapshot(self):
+        def partial():
+            yield (0, "Ascend", 100, 4096, [(12, 75)])
+            raise RuntimeError("second device failed")
+
+        smi = """| NPU ID | Name | Health | Power |
+| 0 | Ascend | OK | 400 |
+|   |        | NA | 180 / 4096 |
+| NPU ID | Process id | Process name | Process memory(MB) |
+| 0 | 32 | python | 90 |
+"""
+        with patch("probe.shutil.which", side_effect=lambda name: name == "npu-smi"), \
+                patch("probe.run", return_value=smi) as run, \
+                patch("probe.detail", side_effect=lambda pid: {"pid": pid}):
+            result = probe.sample(partial)
+        run.assert_called_once_with(["npu-smi", "info"])
+        self.assertEqual([c["used"] for c in result["cards"]], [180])
+        self.assertEqual(result["tasks"], [{"pid": 32}])
+
+    def test_native_query_preserves_logical_ids_and_converts_process_bytes(self):
+        class Driver:
+            def dcmiv2_get_device_list(self, ids, size, capacity):
+                ids[:2] = [4, 7]
+                size._obj.value = 2
+                return 0
+
+            def dcmiv2_get_device_hbm_info(self, index, hbm):
+                hbm._obj.used, hbm._obj.total = 500 + index, 8192
+                return 0
+
+            def dcmiv2_get_device_chip_info(self, index, chip):
+                chip._obj.name = b"Ascend"
+                return 0
+
+            def dcmiv2_get_device_proc_mem_info(self, index, records, size):
+                size._obj.value = int(index == 7)
+                records[0].pid, records[0].bytes = 53, 123 * 1024**2
+                return 0
+
+        driver = Driver()
+        self.assertEqual(dcmi_probe.query(driver), [
+            (4, "Ascend", 504, 8192, []),
+            (7, "Ascend", 507, 8192, [(53, 123)]),
+        ])
+        driver.dcmiv2_get_device_hbm_info = Mock(return_value=1)
+        with self.assertRaises(RuntimeError):
+            dcmi_probe.query(driver)
 
 
 class ProcessTests(unittest.TestCase):
@@ -144,8 +210,54 @@ class ConnectionTests(unittest.TestCase):
         with patch.object(node, "connect", side_effect=app.paramiko.AuthenticationException) as connect:
             for _ in range(2):
                 with self.assertRaises(app.RequestError):
-                    node.sample(False)
+                    node.sample()
             connect.assert_called_once()
+
+    def test_probe_reuses_channel_but_reads_a_new_snapshot(self):
+        server = app.Server(self.config)
+        server.client = Mock()
+        transport = server.client.get_transport.return_value
+        channel = transport.open_session.return_value
+        channel.closed = False
+        reader = channel.makefile.return_value
+        reader.channel = channel
+        reader.readline.side_effect = [b'{"tasks":[{"pid":9}]}\n', b'{"tasks":[]}\n']
+        self.assertEqual(server.sample()["tasks"], [{"pid": 9}])
+        self.assertEqual(server.sample()["tasks"], [])
+        transport.open_session.assert_called_once()
+        self.assertEqual(channel.sendall.call_args_list, [call(app.PROBE), call(b"\n")])
+        server.close()
+        channel.close.assert_called_once()
+
+    def test_transport_timeout_does_not_repeat_a_slow_request(self):
+        server = app.Server(self.config)
+        server.client = Mock()
+        with patch.object(server, "_read_sample", side_effect=TimeoutError) as read:
+            with self.assertRaisesRegex(app.RequestError, "超时"):
+                server.sample()
+        read.assert_called_once_with(app.PROBE)
+        self.assertIsNone(server.client)
+
+    def test_native_worker_eof_retries_without_native_code(self):
+        server = app.Server(self.config)
+        server.client = Mock()
+        first, second = Mock(), Mock()
+        server.client.get_transport.return_value.open_session.side_effect = [first, second]
+        for ch, data in [(first, b""), (second, b'{"tasks":[{"pid":10}]}\n')]:
+            ch.makefile.return_value.channel = ch
+            ch.makefile.return_value.readline.return_value = data
+        self.assertEqual(server.sample()["tasks"], [{"pid": 10}])
+        first.close.assert_called_once()
+        second.sendall.assert_called_once_with(app.SMI_PROBE)
+        self.assertNotIn(b"dcmiv2_init", app.SMI_PROBE)
+
+    def test_idle_worker_exits_without_spontaneous_sampling(self):
+        with patch("probe.select.select", return_value=([], [], [])) as wait, \
+                patch("probe.sample", return_value={"tasks": []}) as collect, \
+                patch("builtins.print"):
+            probe.serve()
+        collect.assert_called_once()
+        self.assertEqual(wait.call_args.args[-1], 75)
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
     def test_encrypted_roundtrip_and_remove(self):

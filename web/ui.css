@@ -144,6 +144,7 @@ input[type=checkbox] {min-height:0;width:15px;height:15px;accent-color:var(--bra
 .chips button {min-height:31px;font-size:12px;padding:0 10px}
 .chips .chosen {color:var(--brand);background:#e9edff;border-color:#a3b0fa;font-weight:600}
 #detailbody .note {margin:6px 0 16px}
+.owners {margin-top:8px;color:var(--brand);font-size:13px;font-weight:500;overflow-wrap:anywhere}
 .task {border-radius:12px;background:white;border:1px solid var(--line);padding:18px 20px;margin-bottom:14px}
 .tasktop {gap:10px;flex-wrap:wrap;color:var(--muted);font-size:13px;margin-bottom:12px;overflow-wrap:anywhere}
 .tasktop strong {font-weight:650;font-size:16px;color:var(--ink)}

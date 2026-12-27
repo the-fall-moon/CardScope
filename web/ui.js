@@ -88,10 +88,10 @@ function renderStats() {
       total ? "/ "+gib(total)+" GiB" : "GiB",
       `<span class="ring" style="--ratio:${ratio}%"><b>${total ? ratio+"%" : "—"}</b></span>`,"purple") +
     metric("运行进程",active.length ? tasks : "—","个",badge("tasks"),"orange");
-  const busy = all.some(n => n.busy);
+  const pending = all.filter(n => n.busy).length;
   const last = Math.max(0,...active.map(n => n.data.time));
-  $("#updated").textContent = demo ? "" : busy ? "正在采集…" : last ? "更新于 " + time(last) : "";
-  $("#refresh").classList.toggle("spin",busy);
+  $("#updated").textContent = demo ? "" : pending ? `正在采集 · 剩余 ${pending} 台` : last ? "更新于 " + time(last) : "";
+  $("#refresh").classList.toggle("spin",pending > 0);
 }
 function cardButton(c, i) {
   const p = pct(c), level = p == null ? "unknown" : p >= 80 ? "high" : p >= 50 ? "mid" : "low";
@@ -177,47 +177,59 @@ function renderDetail() {
     body.innerHTML = '<div class="empty">'+esc(n.error || "正在查询任务…")+'</div>';
     return;
   }
-  const tasks = d.tasks.filter(t => !filter || d.jobs.some(j => j.pid === t.pid && j.device === filter));
-  const warn = [n.error && n.error+" · 上次采样 "+time(d.time), ...d.warnings].filter(Boolean);
+  const allocations = new Map();
+  for (const job of d.jobs) {
+    if (!allocations.has(job.pid)) allocations.set(job.pid, []);
+    allocations.get(job.pid).push(job);
+  }
+  const tasks = d.tasks.filter(t => !filter || allocations.get(t.pid)?.some(j => j.device === filter));
+  const owners = [...new Set(tasks.map(t => [t.user, t.name || t.container?.slice(0,12)]
+    .filter(Boolean).join(" · ")).filter(Boolean))];
+  const warn = [n.error && n.error+" · 显示上次采样（"+time(d.time)+"），数据可能已过期", ...d.warnings].filter(Boolean);
   const opened = [...body.querySelectorAll("details[open] summary")].map(s => s.textContent);
   const scroll = body.scrollTop;
   body.innerHTML = `<div class="chips">${[null,...d.cards.map(c => c.id)].map((id,i) =>
     `<button class="${filter === id ? "chosen" : ""}" data-index="${i}">${esc(id ?? "全部设备")}</button>`).join("")}</div>
     ${warn.length ? '<div class="warning">'+esc(warn.join(" · "))+'</div>' : ""}
     <h2>占卡进程 <small>${tasks.length}</small></h2>
+    ${owners.length ? '<div class="owners">账号与容器　'+owners.map(esc).join('，')+'</div>' : ""}
     <p class="note">命令可能含敏感参数，请谨慎分享。PWD 可能继承自父进程。若任务会切换目录，启动时可在命令前加 <code>CARDSCOPE_DIR="$PWD"</code> 标记启动路径。</p>
-    ${tasks.map(t => taskRow(t,d.jobs.filter(j => j.pid === t.pid))).join("") ||
-      '<div class="empty">'+(n.busy ? "正在读取任务…" : d.jobs.length && !d.tasks.length ? "未能读取任务详情" : "驱动未报告占卡进程")+'</div>'}`;
+    ${tasks.map(t => taskRow(t,allocations.get(t.pid) || [])).join("") ||
+      '<div class="empty">'+(d.jobs.length && !d.tasks.length ? "未能读取任务详情" : "驱动未报告占卡进程")+'</div>'}`;
   body.querySelectorAll("details").forEach(e => e.open = opened.includes(e.querySelector("summary").textContent));
   body.scrollTop = scroll;
 }
-async function sample(n, full=false) {
-  if (demo || !nodes.includes(n)) return;
-  if (n.busy) {
-    if (full && !n.full) n.again = true;
-    return;
-  }
+let renderPending = false, rowsChanged = false;
+function scheduleRender(updateRows = false) {
+  rowsChanged ||= updateRows;
+  if (renderPending) return;
+  renderPending = true;
+  requestAnimationFrame(() => {
+    renderPending = false;
+    if (rowsChanged) render();
+    else renderStats();
+    rowsChanged = false;
+  });
+}
+async function sample(n) {
+  if (demo || !nodes.includes(n) || n.busy) return;
   n.busy = true;
-  n.full = full;
-  renderStats();
+  scheduleRender();
   if (selected === n) $("#resample").classList.add("spin");
   try {
-    n.data = await api("sample",{id:n.id, full});
-    if (selected !== n) n.data.tasks = [];
+    // Atomically replace the entire snapshot, including an empty process list.
+    n.data = await api("sample",{id:n.id});
     n.error = "";
   } catch(e) {
     n.error = e.message;
   } finally {
     n.busy = false;
-    const follow = n.again && selected === n;
-    n.again = false;
-    if (follow) return sample(n,true);
-    render();
+    scheduleRender(true);
     if (selected === n) renderDetail();
   }
 }
 function refresh() {
-  if (!demo) nodes.forEach(n => sample(n,selected === n));
+  if (!demo) nodes.forEach(sample);
 }
 function schedule() {
   clearInterval(timer);
@@ -226,6 +238,16 @@ function schedule() {
     if (!document.hidden && !(selected && window.getSelection().toString())) refresh();
   },seconds*1000);
 }
+document.addEventListener("visibilitychange", () => {
+  const interval = Number($("#interval").value) * 1000;
+  if (document.hidden || !interval || demo) return;
+  // A minimized window may have skipped many polls. Refresh overdue hosts
+  // immediately on return, while keeping their last snapshot available.
+  for (const n of nodes) {
+    if (!n.data || Date.now() - n.data.time >= interval) sample(n);
+  }
+  schedule();
+});
 
 $("#monitor").onclick = () => { management = false; render(); };
 $("#manage").onclick = () => { management = true; render(); };
@@ -240,9 +262,8 @@ $("#refresh").onclick = refresh;
 $("#interval").onchange = schedule;
 $("#query").oninput = render;
 $("#status").onchange = render;
-$("#resample").onclick = () => sample(selected,true);
+$("#resample").onclick = () => sample(selected);
 $("#details").onclose = () => {
-  if (selected && !demo && selected.data) selected.data.tasks = [];
   selected = undefined;
   $("#detailbody").replaceChildren();
 };
@@ -280,7 +301,6 @@ document.addEventListener("click",async event => {
   selected = n;
   filter = n.data?.cards[button?.dataset.card]?.id ?? null;
   $("#details").showModal();
-  sample(n,true);
   renderDetail();
 });
 $("#remove").onclick = async () => {

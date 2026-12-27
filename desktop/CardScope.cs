@@ -9,7 +9,7 @@ using Microsoft.Web.WebView2.WinForms;
 
 [assembly: System.Reflection.AssemblyProduct("CardScope")]
 [assembly: System.Reflection.AssemblyTitle("CardScope 显存看板")]
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 
 internal sealed class CardScope : Form
 {

@@ -1,7 +1,8 @@
-"""One read-only sample on the Linux host. Sent to python3 over SSH stdin."""
+"""Read-only samples, one per request over the owning SSH channel."""
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -194,13 +195,29 @@ def run(args, timeout=8):
                                    env=dict(os.environ, LC_ALL="C")).decode("utf-8", "replace")
 
 
-def sample(full=False):
+def fast_ascend(query):
+    """Use a complete DCMI snapshot or discard it and run the original command."""
+    try:
+        cards, jobs = [], []
+        for index, model, used, total, processes in query():
+            card = device("NPU", index, model, used, total)
+            cards.append(card)
+            jobs.extend(allocation(card, pid, memory) for pid, memory in processes)
+        if cards:
+            return cards, jobs, []
+    except (OSError, AttributeError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def sample(dcmi=None):
     cards, jobs, warnings = [], [], []
     for args, parse in [(["npu-smi", "info"], ascend), (["nvidia-smi", "-q", "-x"], nvidia)]:
         if not shutil.which(args[0]):
             continue
         try:
-            items, entries, notes = parse(run(args))
+            fast = fast_ascend(dcmi) if dcmi and parse is ascend else None
+            items, entries, notes = fast or parse(run(args))
             if not items:
                 warnings.append(args[0] + " 没有返回可识别的设备")
             cards.extend(items)
@@ -212,21 +229,28 @@ def sample(full=False):
         return {"error": " · ".join(warnings) or "未找到 npu-smi 或 nvidia-smi，请检查 SSH 的 PATH"}
     if any(not c["total"] or c["used"] is None for c in cards):
         warnings.append("部分设备的显存读数不可用")
-    tasks = []
-    if full:
-        tasks = [detail(pid) for pid in sorted({j["pid"] for j in jobs})]
-        if any(t.get("container") for t in tasks) and shutil.which("docker"):
-            try:
-                listing = run(["docker", "--host", "unix:///var/run/docker.sock", "ps",
-                               "--no-trunc", "--format", "{{.ID}} {{.Names}}"], 3)
-                names = dict(line.split(None, 1) for line in listing.splitlines() if line)
-                for task in tasks:
-                    if task.get("container") in names:
-                        task.update(kind="Docker", name=names[task["container"]])
-            except (subprocess.SubprocessError, OSError, ValueError):
-                pass
+    tasks = [detail(pid) for pid in sorted({j["pid"] for j in jobs})]
+    if any(t.get("container") for t in tasks) and shutil.which("docker"):
+        try:
+            listing = run(["docker", "--host", "unix:///var/run/docker.sock", "ps",
+                           "--no-trunc", "--format", "{{.ID}} {{.Names}}"], 3)
+            names = dict(line.split(None, 1) for line in listing.splitlines() if line)
+            for task in tasks:
+                if task.get("container") in names:
+                    task.update(kind="Docker", name=names[task["container"]])
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
     return dict(cards=cards, jobs=jobs, tasks=tasks, warnings=list(dict.fromkeys(warnings)))
 
 
+def serve(dcmi=None):
+    # Idle connections expire even if the client dies without a clean SSH EOF.
+    stream = sys.stdin.buffer
+    while True:
+        print(json.dumps(sample(dcmi), separators=(",", ":")), flush=True)
+        if not select.select([stream], [], [], 75)[0] or stream.read(1) != b"\n":
+            return
+
+
 if __name__ == "__main__":
-    print(json.dumps(sample("--detail" in sys.argv)))
+    print(json.dumps(sample()))
