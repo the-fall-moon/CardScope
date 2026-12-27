@@ -1,4 +1,4 @@
-"""CardScope local-only HTTP service and SSH transport."""
+"""CardScope SSH collector. Only the desktop process owns the input/output pipes."""
 import argparse
 import ctypes
 import ipaddress
@@ -9,8 +9,6 @@ import secrets
 import sys
 import threading
 import time
-import webbrowser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import paramiko
@@ -21,8 +19,6 @@ PROBE = b"\n".join((_BASE, (HERE / "dcmi_probe.py").read_bytes(), b"serve(dcmi_q
 SMI_PROBE = _BASE + b"\nserve()\n"
 MAX_RESULT = 16 * 1024 * 1024
 STORE = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "CardScope" / "servers.bin"
-ASSETS = {"/": ("index.html", "text/html"), "/ui.css": ("ui.css", "text/css"),
-          "/ui.js": ("ui.js", "text/javascript"), "/demo.js": ("demo.js", "text/javascript")}
 
 
 def protect(data, decrypt=False):
@@ -198,7 +194,7 @@ class Fleet:
         self.saved = {}
         for cfg in presets:
             self.insert(Server(cfg))
-        if os.name == "nt" and store.exists():
+        if os.name == "nt" and store is not None and store.exists():
             for cfg in json.loads(protect(store.read_bytes(), decrypt=True)):
                 node = Server(cfg)
                 self.saved[node.address] = node.config
@@ -223,11 +219,13 @@ class Fleet:
         self.saved = data
 
     def handle(self, route, args):
-        if route == "/api/list":
+        if route == "list":
             with self.lock:
-                return dict(nodes=[n.public() for n in self.nodes.values()], save=os.name == "nt")
-        if route == "/api/add":
+                return dict(nodes=[n.public() for n in self.nodes.values()], save=os.name == "nt" and self.store is not None)
+        if route == "add":
             node = Server(args)
+            if self.store is None:
+                node.config["remember"] = False
             with self.lock:
                 if any(n.address == node.address for n in self.nodes.values()):
                     raise RequestError("该 IP 和端口已添加")
@@ -249,7 +247,7 @@ class Fleet:
             node = self.nodes.get(args.get("id"))
             if not node:
                 raise RequestError("服务器已移除")
-            if route == "/api/remove":
+            if route == "remove":
                 del self.nodes[node.id]
                 if node.config["remember"]:
                     try:
@@ -257,9 +255,9 @@ class Fleet:
                     except OSError:
                         self.insert(node)
                         raise
-            elif route != "/api/sample":
+            elif route != "sample":
                 raise RequestError("接口不存在")
-        if route == "/api/remove":
+        if route == "remove":
             with node.lock:
                 node.retired = True
                 node.close()
@@ -267,93 +265,45 @@ class Fleet:
         return node.sample()
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+def serve_pipe(fleet, source, output):
+    """One UTF-8 JSON line per call. SSH waits on one host never block another."""
+    writer = threading.Lock()
 
-    def setup(self):
-        super().setup()
-        self.connection.settimeout(35)
-
-    def reply(self, code, obj, mime="application/json"):
-        body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", mime + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
-                         "base-uri 'none'; form-action 'none'; style-src 'self' 'unsafe-inline'")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        if self.headers.get("Host") != self.server.host or self.path not in ASSETS:
-            return self.reply(404, {})
-        path, mime = ASSETS[self.path]
-        self.reply(200, (HERE / "web" / path).read_bytes(), mime)
-
-    def do_POST(self):
-        if (self.headers.get("Host") != self.server.host
-                or self.headers.get("Origin") not in (None, "http://" + self.server.host)
-                or not secrets.compare_digest(self.headers.get("X-CardScope", "").encode(),
-                                              self.server.token.encode())):
-            return self.reply(403, dict(error="请从启动窗口重新打开看板"))
+    def reply(request):
         try:
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size < 16384:
-                raise RequestError("请求大小异常")
-            args = json.loads(self.rfile.read(size))
-            if not isinstance(args, dict):
-                raise RequestError("无效的参数")
-            result = self.server.fleet.handle(self.path, args)
+            data = fleet.handle(request["op"], request["args"])
         except FirstContact as e:
-            return self.reply(409, dict(fingerprint=str(e)))
+            data = dict(fingerprint=str(e))
         except RequestError as e:
-            return self.reply(400, dict(error=str(e)))
+            data = dict(error=str(e))
         except OSError:
-            return self.reply(500, dict(error="读写本地加密配置失败"))
+            data = dict(error="读写本地加密配置失败")
         except Exception:
-            return self.reply(500, dict(error="请求处理失败"))
-        self.reply(200, result)
+            data = dict(error="请求处理失败")
+        data["seq"] = request["seq"]
+        response = json.dumps(data, separators=(",", ":")).encode("ascii") + b"\n"
+        with writer:
+            output.write(response)
+            output.flush()
+
+    for line in source:
+        request = json.loads(line)
+        threading.Thread(target=reply, args=(request,), daemon=True).start()
+        del request, line
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--profile-stdin", action="store_true")
-    parser.add_argument("--desktop", action="store_true",
-                        help="Serve only while the desktop window holds stdin open")
+    parser.add_argument("--temporary", action="store_true")
     args = parser.parse_args()
-    profiles = [json.loads(sys.stdin.buffer.readline().decode("utf-8-sig"))] if args.profile_stdin else []
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as httpd:
-        httpd.host = "127.0.0.1:%d" % httpd.server_port
-        httpd.token = secrets.token_urlsafe(32)
-        httpd.fleet = Fleet(profiles)
-        url = "http://" + httpd.host + "/#" + httpd.token
-        try:
-            if args.desktop:
-                # The window owns the only write end. EOF also covers a crashed UI.
-                worker = threading.Thread(target=httpd.serve_forever, args=(0.1,), daemon=True)
-                worker.start()
-                try:
-                    print(url, flush=True)
-                    sys.stdin.buffer.read(1)
-                finally:
-                    httpd.shutdown()
-                    worker.join()
-            else:
-                print("CardScope  |  Ctrl+C to stop\n" + url, flush=True)
-                if not args.no_browser:
-                    webbrowser.open(url)
-                httpd.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            for node in list(httpd.fleet.nodes.values()):
-                node.close()
+    profiles = [json.loads(sys.stdin.buffer.readline())] if args.profile_stdin else []
+    fleet = Fleet(profiles, store=None if args.temporary else STORE)
+    try:
+        serve_pipe(fleet, sys.stdin.buffer, sys.stdout.buffer)
+    finally:
+        for node in list(fleet.nodes.values()):
+            node.close()
 
 
 if __name__ == "__main__":

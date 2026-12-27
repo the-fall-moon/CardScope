@@ -1,29 +1,31 @@
 # CardScope 桌面显存看板
 
-在 PC 上查看多台 Linux 宿主机的 GPU / NPU 显存和占卡任务。看板通过 SSH 按需采样，远端无需部署常驻服务。
+在一个 Windows 窗口里查看多台 Linux 服务器的 GPU / NPU 显存和占卡任务。每行最多显示 8 张卡，16 张卡自动排成两行。每次刷新都会同时采集任务信息，点开详情即可查看最近一次的结果。
 
-**v1.2.0** 每轮刷新同时读取显存和进程详情。点开服务器或单卡即可查看最近一次采样的账号、容器、目录和命令，不会再触发一次远程查询。
+**[下载 CardScope.exe（Windows x64）](https://github.com/the-fall-moon/CardScope/releases/latest/download/CardScope.exe)**　·　[版本说明和 SHA-256](https://github.com/the-fall-moon/CardScope/releases/latest)
+
+从 v1.2.1 起只需下载一个 EXE。原生 Windows 窗口内置 Python 和 SSH 依赖，双击即可运行。应用不启动浏览器、WebView2、HTTP 服务或命令行窗口，不监听本地端口。
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/the-fall-moon/CardScope/releases/latest) 下载 Windows x64 压缩包并完整解压。保留 DLL、Python 源文件和 `web` 目录。
-2. 确认电脑满足下方运行环境要求。在解压后的应用目录执行一次 `python -m pip install -r requirements.txt` 安装 Python 依赖。
-3. 双击 `CardScope.exe` 打开桌面窗口。首次使用可先浏览演示数据，再添加自己的服务器。
+1. 下载并双击 `CardScope.exe`。无需解压、安装 Python 或执行安装命令。首次使用可先浏览带「演示」标记的示例数据。
+2. 点击「添加服务器」，填写 IP、SSH 端口、账号和密码。首次连接先向管理员核对 SSH 主机指纹，再确认登录。连接成功后看板自动切换到真实数据，可继续添加其他服务器。
+3. 点击服务器查看全部占卡任务，或点击单卡筛选。**点击详情左侧的虚化区域**、点击面板右上角的 × 或按 Esc 返回列表。
 
-如果从源码运行，先在仓库根目录的 PowerShell 执行 `.\desktop\build.ps1` 生成 EXE。只想预览时也可以直接打开 [web/index.html](web/index.html)，无需连接任何服务器。
+**从旧版升级**　关闭旧版窗口，将新 EXE 放在任意可运行程序的目录即可。使用同一 Windows 账户时，应用会读取原有的加密配置并自动连接。无需携带旧版的 DLL、脚本或网页目录。
 
 ## 窗口操作
 
-- **启动**　看板会自动连接已在当前 Windows 账户下加密保存的服务器。没有已保存的服务器时显示带标记的演示数据。
-- **添加服务器**　点击「添加服务器」，填写 IP、SSH 端口、账号和密码。首次连接先向管理员核对 SSH 主机指纹，再确认登录。添加成功后切换到真实数据，可继续添加其他服务器。
+- **刷新**　默认每 15 秒自动更新，可调整间隔或暂停。按 F5 或点刷新按钮可立即采样，详情面板内只刷新当前服务器。最小化期间暂停定时采样。
+- **查找**　按名称、IP 或显卡型号搜索，也可筛选在线、连接失败或高占用的服务器。
 - **置顶**　点击右上角「窗口置顶」，按钮会变为「已置顶」。再次点击取消。每次打开默认不置顶，各窗口单独控制。
-- **关闭**　点击标题栏的 × 或按 Alt+F4，退出此窗口及其采集服务并断开 SSH。最小化仍保留应用，关闭不会影响远端已有任务。
+- **关闭**　点击标题栏的 × 或按 Alt+F4，退出此窗口和随它启动的采集进程并断开 SSH。远端已有任务会继续运行。
 
 ## 运行环境
 
-桌面版用于 Windows 10/11 x64，需要 .NET Framework 4.8、Microsoft Edge WebView2 运行时、Python 3.10+ 和 Paramiko。启动时优先使用项目的 `.venv\Scripts\python.exe`，也可使用 PATH 中的 Python。
+适用于标准安装的 **Windows 10 22H2 / Windows 11 x64**，使用[系统自带的 .NET Framework 4.8 或更高版本](https://learn.microsoft.com/en-us/dotnet/framework/get-started/system-requirements)。精简系统需保留 WPF 和 .NET Framework 组件。发布的 EXE 尚未进行代码签名，Windows 可能提示未知发布者，请核对下载来源及 Release 中的 SHA-256。
 
-正常使用时仅显示看板窗口，无需打开浏览器或命令行。当前发行包未包含 Python 解释器，CardScope.exe 未使用代码签名证书签名。
+程序启动时将内置采集器释放到当前用户的独立临时目录，启动隐藏的 Python 子进程，正常退出时清理该目录。请确保临时目录可写、允许执行程序且空间充足。运行时无需下载组件。
 
 ## 服务器条件
 
@@ -34,11 +36,11 @@
 | 昇腾 NPU | 优先使用驱动 DCMI v2，兼容 `npu-smi info` | 并行读取各卡 HBM，按逻辑设备 ID 关联进程。驱动接口不可用或查询不完整时，改用命令行重新采集整组 NPU |
 | NVIDIA GPU | `nvidia-smi -q -x` | 按物理 GPU 读取显存及驱动报告的进程。MIG 实例不单独成卡 |
 
-驱动可能预留显存，进程显存之和与设备总占用可能不同。列表显示 GiB，悬停单卡可看 MiB 数值。低于 50% 为绿色，50% 至 79% 为蓝色，80% 及以上为橙色。数值按页面显示的整数占比划分。无法读取的数值显示为不可用。采样失败时旧数据变灰并标注时间，汇总仅计在线服务器。
+驱动可能预留显存，进程显存之和与设备总占用可能不同。列表显示 GiB，悬停单卡可看 MiB 数值。低于 50% 为绿色，50% 至 79% 为蓝色，80% 及以上为橙色。数值按看板显示的整数占比划分。无法读取的数值显示为不可用。采样失败时旧数据变灰并标注时间，汇总仅计在线服务器。
 
 ## 查看任务
 
-1. 每台主机独立一组，按每行 8 张卡排列，16 张卡占两行。窄屏可在该主机的卡片区域左右滚动。默认每 15 秒刷新，可手动刷新、暂停或调整间隔。页面隐藏时暂停自动轮询。
+1. 每台主机独立一组。窄屏可在该主机的卡片区域左右滚动。
 2. 点击机器名或所在行查看全部进程。点击单张卡查看对应进程，点击「全部设备」取消筛选。详情顶部汇总当前筛选的账号和容器。一个 PID 占多张卡时合并展示，在同一主机上只计一次。
 3. 在详情查看宿主机 PID、用户、进程显存、容器名称或 ID、容器 PID、工作目录、可执行文件及完整命令。点击复制按钮可复制整段内容。常见分布式启动器的直接父进程命令可展开查看。
 4. 从「服务器管理」移除连接时会删除本应用保存的对应配置。此操作不会停止服务器任务。
@@ -59,10 +61,25 @@
 
 ## 本地数据与隐私
 
-服务只绑定 `127.0.0.1`，前端资源随应用提供。默认密码只保留在本次运行中。Windows 可勾选使用当前账户加密保存，配置写入 `%LOCALAPPDATA%\CardScope\servers.bin`，由 DPAPI 保护。切勿把该文件放入分发包。
+窗口与采集进程通过私有输入输出管道通信。默认密码只保留在本次运行中。可勾选使用 Windows 当前账户加密保存，配置写入 `%LOCALAPPDATA%\CardScope\servers.bin`，由 DPAPI 保护。切勿分享该文件。需要临时演示时，可在快捷方式目标后加 ` --temporary`，本次运行将跳过已有配置并禁用保存。
 
-即使未打开详情，每次刷新也会将占卡进程的完整命令、路径等信息通过 SSH 传回本机。看板仅在内存中保留每台服务器最近一次成功的快照，关闭详情后仍可重新查看。应用不将任务信息写入配置、浏览器持久存储或日志。演示和测试使用文档示例网段中的虚构地址。提交问题或截图前，请去掉真实地址、用户信息、任务路径和命令中的敏感参数。
+即使未打开详情，每次刷新也会将占卡进程的完整命令、路径等信息通过 SSH 传回本机。看板仅在内存中保留每台服务器最近一次成功的快照，关闭详情后仍可重新查看。应用不将任务信息写入配置或日志。演示和测试使用文档示例网段中的虚构地址。提交问题或截图前，请去掉真实地址、用户信息、任务路径和命令中的敏感参数。
 
-## 检查
+## 从源码构建与测试（仅开发者）
 
-在项目目录执行 `python -m unittest -v` 运行离线测试，无需连接服务器。`probe.py` 负责设备与进程采集，`dcmi_probe.py` 负责昇腾驱动查询，`app.py` 管理 SSH 连接及本地 HTTP 服务。页面位于 `web/`，Windows 窗口位于 `desktop/CardScope.cs`。构建脚本从 NuGet 取固定版本的 WebView2 SDK，核对压缩包 SHA-256 及三个运行库的微软签名。许可与声明位于 `desktop/WebView2-LICENSE.txt` 和 `desktop/WebView2-NOTICE.txt`。
+在 Windows x64 上准备 Python 3.10+、PowerShell 和系统 .NET Framework 4.8 的 C# 编译器。在仓库根目录运行以下命令生成 `CardScope.exe`。
+
+```powershell
+.\desktop\build.ps1
+```
+
+首次构建从 python.org 下载 [CPython 3.14.11 嵌入包](https://www.python.org/ftp/python/3.14.11/)，从 PyPI 下载 [Paramiko](https://pypi.org/project/paramiko/5.0.0/#files) 及其依赖。[`desktop/pack.py`](desktop/pack.py) 和 [`desktop/wheels.json`](desktop/wheels.json) 锁定文件及 SHA-256。构建只打包校验过的发行文件和三个采集脚本，缓存位于 `.build/downloads`。发行文件保留了 `python/LICENSE.txt` 和各包 `.dist-info/licenses/` 中的许可声明。
+
+在开发用 Python 环境安装测试依赖，再运行离线测试。请先构建 EXE，以便同时验证内置解释器和 Windows GUI 启动方式。
+
+```powershell
+python -m pip install -r requirements.txt
+python -m unittest -v
+```
+
+窗口布局和交互位于 [`desktop/`](desktop/)。[`app.py`](app.py) 管理 SSH、加密配置和管道请求，[`probe.py`](probe.py) 采集设备与进程数据，[`dcmi_probe.py`](dcmi_probe.py) 查询昇腾驱动。远端采集使用 Python 标准库，无需安装本机的 SSH 依赖。

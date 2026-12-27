@@ -1,20 +1,19 @@
 """Offline regressions. All host information and passwords here are synthetic."""
 import json
 import os
+import queue
 import secrets
 import shlex
-import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
-
-from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
 
 import app
 import dcmi_probe
@@ -265,56 +264,138 @@ class ConnectionTests(unittest.TestCase):
             store = Path(tmp) / "servers.bin"
             fleet = app.Fleet(store=store)
             with patch.object(app.Server, "sample", return_value={"cards": []}):
-                fleet.handle("/api/add", dict(self.config, remember=True))
-                fleet.handle("/api/add", dict(self.config, host="192.0.2.10"))
+                fleet.handle("add", dict(self.config, remember=True))
+                fleet.handle("add", dict(self.config, host="192.0.2.10"))
             self.assertNotIn(self.config["password"].encode(), store.read_bytes())
             restored = app.Fleet(store=store)
             node, = restored.nodes.values()
             self.assertEqual(node.config["password"], self.config["password"])
-            self.assertNotIn("password", restored.handle("/api/list", {})["nodes"][0])
-            restored.handle("/api/remove", {"id": node.id})
+            self.assertNotIn("password", restored.handle("list", {})["nodes"][0])
+            restored.handle("remove", {"id": node.id})
             self.assertFalse(app.Fleet(store=store).nodes)
 
 
 class DesktopTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows embedded runtime")
+    def test_standalone_payload_reads_existing_encrypted_profile_without_system_python(self):
+        runtime = app.HERE / ".build" / "runtime.zip"
+        exe = app.HERE / "CardScope.exe"
+        if not runtime.is_file() or not exe.is_file():
+            self.skipTest("Build the desktop application before testing the embedded runtime")
+        self.assertTrue(runtime.read_bytes() in exe.read_bytes(), "EXE has a stale embedded runtime")
+        with tempfile.TemporaryDirectory(prefix="CardScope 单文件 ") as folder:
+            root = Path(folder)
+            with zipfile.ZipFile(runtime) as package:
+                package.extractall(root)
+            for script in ("app.py", "probe.py", "dcmi_probe.py"):
+                self.assertEqual((root / script).read_bytes(), (app.HERE / script).read_bytes())
+            profile = dict(ConnectionTests.config, remember=True, name="训练 · Demo")
+            store = root / "CardScope" / "servers.bin"
+            store.parent.mkdir()
+            store.write_bytes(app.protect(json.dumps([profile]).encode()))
+            env = dict(os.environ, LOCALAPPDATA=folder,
+                       PATH=str(Path(os.environ["WINDIR"]) / "System32"),
+                       PYTHONHOME=str(root / "absent"), PYTHONPATH=str(root / "absent"))
+            code = (
+                "import ctypes,runpy,sys; "
+                "assert not ctypes.windll.kernel32.GetConsoleWindow(); "
+                "assert sys.flags.isolated; "
+                "runpy.run_path('app.py',run_name='__main__')"
+            )
+            with subprocess.Popen(
+                [str(root / "python" / "pythonw.exe"), "-I", "-B", "-u", "-X", "utf8", "-c", code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=root, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+            ) as proc:
+                try:
+                    proc.stdin.write(b'{"seq":9,"op":"list","args":{}}\n')
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    proc.stdin.close()
+                    self.assertEqual(proc.wait(timeout=6), 0)
+                    self.assertNotIn(profile["password"].encode(), line)
+                    response = json.loads(line)
+                    self.assertTrue(response["save"])
+                    self.assertEqual(response["nodes"][0]["name"], profile["name"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
     @unittest.skipUnless(os.name == "nt", "Windows PE")
     def test_window_launcher_has_no_console(self):
         launcher = app.HERE / "CardScope.exe"
         if not launcher.exists():
             self.skipTest("Run desktop/build.ps1 to test the compiled launcher")
-        data = launcher.read_bytes()
-        pe = struct.unpack_from("<I", data, 0x3C)[0]
-        self.assertEqual(data[pe:pe + 4], b"PE\x00\x00")
-        # IMAGE_OPTIONAL_HEADER.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI
-        self.assertEqual(struct.unpack_from("<H", data, pe + 24 + 68)[0], 2)
+        desktop = launcher.read_bytes()
+        self.assertTrue("pythonw.exe".encode("utf-16le") in desktop)
+        with zipfile.ZipFile(app.HERE / ".build" / "runtime.zip") as archive:
+            collector = archive.read("python/pythonw.exe")
+        for data in (desktop, collector):
+            pe = struct.unpack_from("<I", data, 0x3C)[0]
+            self.assertEqual(data[pe:pe + 4], b"PE\x00\x00")
+            # IMAGE_OPTIONAL_HEADER.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_GUI
+            self.assertEqual(struct.unpack_from("<H", data, pe + 24 + 68)[0], 2)
 
     def test_window_pipe_owns_service_lifetime(self):
-        # A simulated profile is sent on the same pipe held by the real window.
-        # Reading /api/list must not trigger an SSH connection.
+        # No SSH access, local ports, existing profiles or user data are needed.
         with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
-            [sys.executable, "-B", str(app.HERE / "app.py"), "--desktop", "--profile-stdin"],
+            [sys.executable, "-B", str(app.HERE / "app.py"), "--temporary", "--profile-stdin"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=dict(os.environ, LOCALAPPDATA=tmp),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as proc:
             try:
-                proc.stdin.write(json.dumps(ConnectionTests.config).encode() + b"\n")
+                profile = dict(ConnectionTests.config, name="示例 · 训练")
+                proc.stdin.write(json.dumps(profile, ensure_ascii=False).encode() + b"\n")
+                proc.stdin.write(b'{"seq":42,"op":"list","args":{}}\n')
                 proc.stdin.flush()
-                url = urlsplit(proc.stdout.readline().decode().strip())
-                self.assertEqual(url.hostname, "127.0.0.1")
-                request = Request("http://" + url.netloc + "/api/list", data=b"{}",
-                                  headers={"X-CardScope": url.fragment})
-                with build_opener(ProxyHandler({})).open(request, timeout=3) as response:
-                    node, = json.load(response)["nodes"]
-                    self.assertEqual(node["host"], ConnectionTests.config["host"])
+                line = proc.stdout.readline()
+                response = json.loads(line)
+                self.assertNotIn(profile["password"].encode(), line)
+                self.assertFalse(response["save"])
+                self.assertEqual(response["seq"], 42)
+                node, = response["nodes"]
+                self.assertEqual(node["name"], profile["name"])
                 proc.stdin.close()
                 self.assertEqual(proc.wait(timeout=4), 0)
-                with socket.socket() as sock:
-                    sock.settimeout(0.3)
-                    self.assertNotEqual(sock.connect_ex((url.hostname, url.port)), 0)
+                self.assertFalse(list(Path(tmp).rglob("servers.bin")))
             finally:
                 if proc.poll() is None:
                     proc.kill()
+
+    def test_slow_host_does_not_block_another_reply(self):
+        unblock = threading.Event()
+        slow = threading.Event()
+        messages = queue.Queue()
+
+        def handle(op, args):
+            if args["id"] == "slow":
+                slow.set()
+                unblock.wait(5)
+            return {"host": args["id"]}
+
+        def requests():
+            yield b'{"seq":1,"op":"sample","args":{"id":"slow"}}\n'
+            self.assertTrue(slow.wait(3))
+            yield b'{"seq":2,"op":"sample","args":{"id":"fast"}}\n'
+
+        output = Mock(write=messages.put)
+        try:
+            app.serve_pipe(Mock(handle=handle), requests(), output)
+            self.assertEqual(json.loads(messages.get(timeout=3)), {"seq": 2, "host": "fast"})
+        finally:
+            unblock.set()
+        self.assertEqual(json.loads(messages.get(timeout=3)), {"seq": 1, "host": "slow"})
+
+    def test_first_contact_does_not_save_a_server(self):
+        fleet = app.Fleet(store=None)
+        request = dict(seq=3, op="add", args=dict(ConnectionTests.config, fingerprint=""))
+        key = ConnectionTests.config["fingerprint"]
+        messages = queue.Queue()
+        with patch.object(app.Server, "sample", side_effect=app.FirstContact(key)):
+            app.serve_pipe(fleet, [json.dumps(request).encode()], Mock(write=messages.put))
+            self.assertEqual(json.loads(messages.get(timeout=3)), {"seq": 3, "fingerprint": key})
+        self.assertEqual(fleet.handle("list", {})["nodes"], [])
 
 
 if __name__ == "__main__":
